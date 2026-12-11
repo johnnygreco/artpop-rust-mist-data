@@ -1,0 +1,83 @@
+name: Sync MIST v2.5 Mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "Comma-separated MIST v2.5 photometric systems"
+        required: true
+        default: "LSST,Roman,HST_ACS_WFC,JWST,HSC,UBVRIplus"
+      rotations:
+        description: "Comma-separated v/vcrit values"
+        required: true
+        default: "0.4"
+      afes:
+        description: "Comma-separated [a/Fe] values"
+        required: true
+        default: "0.0,0.4"
+      release_tag:
+        description: "GitHub Release tag"
+        required: true
+        default: "v2.5-r1"
+      zstd_level:
+        description: "zstd compression level (1..19)"
+        required: true
+        default: "19"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zstd and xz-utils
+        run: sudo apt-get update && sudo apt-get install -y zstd xz-utils
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+      - name: Download existing index if release already exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          if gh release download "${{ inputs.release_tag }}" \
+              --repo "${{ github.repository }}" \
+              --pattern "mist-v2.5-index.json" \
+              --dir dist 2>/dev/null; then
+            echo "Found existing index for ${{ inputs.release_tag }}"
+          else
+            echo "No existing index for ${{ inputs.release_tag }}; creating fresh index."
+          fi
+
+      - name: Stream, compress, and publish each system
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IFS=',' read -ra SYSTEMS <<< "${{ inputs.systems }}"
+          for sys in "${SYSTEMS[@]}"; do
+            sys="$(echo "$sys" | xargs)"
+            [ -z "$sys" ] && continue
+            echo "=== Syncing $sys ==="
+            MERGE_ARG=()
+            if [ -f dist/mist-v2.5-index.json ]; then
+              MERGE_ARG=(--merge-index dist/mist-v2.5-index.json)
+            fi
+            python3 scripts/build_mist_mirror.py \
+              --systems "$sys" \
+              --rotations "${{ inputs.rotations }}" \
+              --afes "${{ inputs.afes }}" \
+              --download \
+              --out dist \
+              "${MERGE_ARG[@]}" \
+              --repo "${{ github.repository }}" \
+              --release-tag "${{ inputs.release_tag }}" \
+              --zstd-level "${{ inputs.zstd_level }}" \
+              --publish
+            # Free runner disk between systems after uploading.
+            rm -rf dist/assets
+          done
