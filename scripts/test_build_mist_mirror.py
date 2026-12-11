@@ -123,6 +123,57 @@ class TestBuildMistMirror(unittest.TestCase):
             self.assertEqual(len(idx2["systems"]["LSST"]["files"]), 1)
             self.assertEqual(len(idx2["systems"]["Roman"]["files"]), 1)
 
+            # 3. Merging into a different release tag must fail loudly (M6).
+            with self.assertRaises(ValueError):
+                bm.build_index(
+                    bm.DEFAULT_REPO,
+                    "v2.5-r2",
+                    {"LSST": idx2["systems"]["LSST"]["files"]},
+                    existing_index=idx2,
+                )
+
+    def test_header_mismatch_rejected_without_leaking_part_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            assets = root / "assets"
+            # Filename says feh=-1.50, header says feh=-1.00.
+            bad_feh = synth_mist_v2_5("Roman", -1.0, 0.4, 0.4).encode()
+            dest = assets / "feh_m150_afe_p4_vvcrit0.4_full.iso.Roman.zst"
+            with self.assertRaises(ValueError):
+                bm.compress_stream_to_zst(io.BytesIO(bad_feh), dest, "feh_m150_afe_p4_vvcrit0.4_full.iso.Roman", "Roman", 3)
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(assets.glob("*.part")), [])
+
+            # Header says LSST, filename says Roman.
+            bad_sys = synth_mist_v2_5("LSST", -1.5, 0.4, 0.4).encode()
+            with self.assertRaises(ValueError):
+                bm.compress_stream_to_zst(io.BytesIO(bad_sys), dest, "feh_m150_afe_p4_vvcrit0.4_full.iso.Roman", "Roman", 3)
+            self.assertEqual(list(assets.glob("*.part")), [])
+
+    def test_publish_uploads_assets_before_index(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            asset = out / "a.zst"
+            asset.write_bytes(b"zst")
+            (out / "SHA256SUMS.txt").write_text("abc  a.zst\n")
+            (out / "mist-v2.5-index.json").write_text("{}\n")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> mock.MagicMock:
+                calls.append(cmd)
+                res = mock.MagicMock()
+                res.returncode = 0
+                return res
+
+            with mock.patch("shutil.which", return_value="/usr/bin/gh"), mock.patch("subprocess.run", side_effect=fake_run):
+                bm.publish_release("owner/repo", "v2.5-r1", out, [asset])
+
+            upload_args = [c[-1] for c in calls if "upload" in c]
+            self.assertEqual([Path(p).name for p in upload_args], ["a.zst", "SHA256SUMS.txt", "mist-v2.5-index.json"])
+
 
 if __name__ == "__main__":
     unittest.main()

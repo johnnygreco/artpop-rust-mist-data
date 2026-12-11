@@ -24,6 +24,10 @@ on:
         required: true
         default: "19"
 
+concurrency:
+  group: mist-mirror-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -38,27 +42,46 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zstd xz-utils
 
       - name: Run unit tests
-        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
+        run: python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
 
       - name: Download existing index if release already exists
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          if gh release download "${{ inputs.release_tag }}" \
-              --repo "${{ github.repository }}" \
-              --pattern "mist-v2.5-index.json" \
-              --dir dist 2>/dev/null; then
-            echo "Found existing index for ${{ inputs.release_tag }}"
+          if view_out="$(gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" 2>&1)"; then
+            echo "Release $RELEASE_TAG exists; checking for existing mist-v2.5-index.json..."
+            if gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" --json assets --jq '.assets[].name' | grep -qx 'mist-v2.5-index.json'; then
+              gh release download "$RELEASE_TAG" \
+                --repo "$TARGET_REPO" \
+                --pattern "mist-v2.5-index.json" \
+                --dir dist
+              echo "Downloaded existing index for $RELEASE_TAG."
+            else
+              echo "Release $RELEASE_TAG exists without mist-v2.5-index.json; starting fresh index."
+            fi
+          elif echo "$view_out" | grep -qi "release not found"; then
+            echo "Release $RELEASE_TAG does not exist yet; starting fresh index."
           else
-            echo "No existing index for ${{ inputs.release_tag }}; creating fresh index."
+            echo "error: failed to inspect release $RELEASE_TAG: $view_out" >&2
+            exit 1
           fi
 
       - name: Stream, compress, and publish each system
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_SYSTEMS: ${{ inputs.systems }}
+          INPUT_ROTATIONS: ${{ inputs.rotations }}
+          INPUT_AFES: ${{ inputs.afes }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ZSTD_LEVEL: ${{ inputs.zstd_level }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
-          IFS=',' read -ra SYSTEMS <<< "${{ inputs.systems }}"
+          set -euo pipefail
+          IFS=',' read -ra SYSTEMS <<< "$INPUT_SYSTEMS"
           for sys in "${SYSTEMS[@]}"; do
             sys="$(echo "$sys" | xargs)"
             [ -z "$sys" ] && continue
@@ -69,14 +92,14 @@ jobs:
             fi
             python3 scripts/build_mist_mirror.py \
               --systems "$sys" \
-              --rotations "${{ inputs.rotations }}" \
-              --afes "${{ inputs.afes }}" \
+              --rotations "$INPUT_ROTATIONS" \
+              --afes "$INPUT_AFES" \
               --download \
               --out dist \
               "${MERGE_ARG[@]}" \
-              --repo "${{ github.repository }}" \
-              --release-tag "${{ inputs.release_tag }}" \
-              --zstd-level "${{ inputs.zstd_level }}" \
+              --repo "$TARGET_REPO" \
+              --release-tag "$RELEASE_TAG" \
+              --zstd-level "$ZSTD_LEVEL" \
               --publish
             # Free runner disk between systems after uploading.
             rm -rf dist/assets

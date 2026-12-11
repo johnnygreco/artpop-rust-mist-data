@@ -114,6 +114,29 @@ def sha256_file(path: Path) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
+def header_matches_system(header_psys: str, system: str) -> bool:
+    hp = header_psys.lower()
+    sys_l = system.lower()
+    if hp.startswith(sys_l) or sys_l in hp:
+        return True
+    aliases = {
+        "HST_ACS_WFC": ("acs/wfc",),
+        "HST_ACS_HRC": ("acs/hrc",),
+        "HST_WFC3": ("wfc3",),
+        "HST_WFPC2": ("wfpc2",),
+        "UBVRIplus": ("ubv", "2mass"),
+        "CFHTugriz": ("cfht",),
+        "SDSSugriz": ("sdss",),
+        "WashDDOuvby": ("washington", "ddo51"),
+        "SPITZER": ("spitzer", "irac"),
+        "SPLUS": ("splus", "s-plus"),
+        "PanSTARRS": ("panstarrs", "pan-starrs"),
+        "IPHAS": ("iphas",),
+        "NIRISS": ("niriss",),
+    }
+    return any(tok in hp for tok in aliases.get(system, ()))
+
+
 def compress_stream_to_zst(
     reader: BinaryIO,
     dest_zst: Path,
@@ -129,49 +152,62 @@ def compress_stream_to_zst(
     dest_zst.parent.mkdir(parents=True, exist_ok=True)
     tmp_zst = dest_zst.with_suffix(dest_zst.suffix + ".part")
     # Standard zstd (no --long) keeps window <= 8 MiB for low-memory pure-Rust ruzstd decoding.
-    cmd = [zstd_bin, f"-{zstd_level}", "-q", "--force", "-o", str(tmp_zst)]
+    cmd = [zstd_bin, f"-{zstd_level}", "-T0", "-q", "--force", "-o", str(tmp_zst)]
     raw_hash = hashlib.sha256()
     raw_bytes = 0
     head_buf = bytearray()
-    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-        assert proc.stdin is not None
-        try:
-            while True:
-                chunk = reader.read(1 << 20)
-                if not chunk:
-                    break
-                if len(head_buf) < 4096:
-                    head_buf.extend(chunk[: 4096 - len(head_buf)])
-                raw_hash.update(chunk)
-                raw_bytes += len(chunk)
-                proc.stdin.write(chunk)
-            proc.stdin.close()
-            stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-            rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"zstd failed for {fname} (rc={rc}): {stderr.strip()}")
-        except Exception:
-            proc.kill()
-            proc.wait()
-            tmp_zst.unlink(missing_ok=True)
-            raise
+    try:
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            assert proc.stdin is not None
+            try:
+                while True:
+                    chunk = reader.read(1 << 20)
+                    if not chunk:
+                        break
+                    if len(head_buf) < 4096:
+                        head_buf.extend(chunk[: 4096 - len(head_buf)])
+                    raw_hash.update(chunk)
+                    raw_bytes += len(chunk)
+                    proc.stdin.write(chunk)
+                proc.stdin.close()
+                stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f"zstd failed for {fname} (rc={rc}): {stderr.strip()}")
+            except Exception:
+                proc.kill()
+                proc.wait()
+                raise
 
-    hdr = parse_mist_header(bytes(head_buf))
-    if not hdr["mist_version"].startswith("2.5"):
-        tmp_zst.unlink(missing_ok=True)
-        raise ValueError(f"{fname}: expected MIST version 2.5, got {hdr['mist_version']!r}")
+        hdr = parse_mist_header(bytes(head_buf))
+        if not hdr["mist_version"].startswith("2.5"):
+            raise ValueError(f"{fname}: expected MIST version 2.5, got {hdr['mist_version']!r}")
+        if not header_matches_system(hdr["photometric_system"], expected_system):
+            raise ValueError(
+                f"{fname}: header photometric system {hdr['photometric_system']!r} does not match {expected_system!r}"
+            )
 
-    parsed = parse_v2_5_filename(fname)
-    if parsed is None:
-        tmp_zst.unlink(missing_ok=True)
-        raise ValueError(f"{fname}: invalid MIST v2.5 filename")
-    feh, afe, rot, file_sys = parsed
-    if file_sys.lower() != expected_system.lower():
-        tmp_zst.unlink(missing_ok=True)
-        raise ValueError(f"{fname}: system {file_sys!r} != expected {expected_system!r}")
+        parsed = parse_v2_5_filename(fname)
+        if parsed is None:
+            raise ValueError(f"{fname}: invalid MIST v2.5 filename")
+        feh, afe, rot, file_sys = parsed
+        if file_sys.lower() != expected_system.lower():
+            raise ValueError(f"{fname}: system {file_sys!r} != expected {expected_system!r}")
+        if (
+            abs(hdr["feh"] - feh) > 1e-4
+            or abs(hdr["afe"] - afe) > 1e-4
+            or abs(hdr["rotation"] - rot) > 1e-4
+        ):
+            raise ValueError(
+                f"{fname}: header values (feh={hdr['feh']}, afe={hdr['afe']}, rot={hdr['rotation']}) "
+                f"disagree with filename (feh={feh}, afe={afe}, rot={rot})"
+            )
 
-    comp_sha, comp_bytes = sha256_file(tmp_zst)
-    os.replace(tmp_zst, dest_zst)
+        comp_sha, comp_bytes = sha256_file(tmp_zst)
+        os.replace(tmp_zst, dest_zst)
+    except Exception:
+        tmp_zst.unlink(missing_ok=True)
+        raise
     return {
         "name": fname,
         "asset": dest_zst.name,
@@ -254,15 +290,22 @@ def ingest_txz_stream(
 
     if isinstance(txz_source, Path):
         if xz_bin:
-            proc = subprocess.Popen([xz_bin, "-dc", "-T0", str(txz_source)], stdout=subprocess.PIPE)
-            assert proc.stdout is not None
-            try:
-                process_tar_fileobj(proc.stdout)
-            finally:
-                proc.stdout.close()
+            with subprocess.Popen([xz_bin, "-dc", "-T0", str(txz_source)], stdout=subprocess.PIPE) as proc:
+                assert proc.stdout is not None
+                try:
+                    process_tar_fileobj(proc.stdout)
+                    # Drain trailing zero-block padding so xz finishes cleanly without SIGPIPE.
+                    while proc.stdout.read(1 << 20):
+                        pass
+                except Exception:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                finally:
+                    proc.stdout.close()
                 rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"xz -dc failed on {txz_source} (rc={rc})")
+                if rc != 0:
+                    raise RuntimeError(f"xz -dc failed on {txz_source} (rc={rc})")
         else:
             with lzma.open(txz_source, "rb") as dec:
                 process_tar_fileobj(dec)
@@ -273,44 +316,50 @@ def ingest_txz_stream(
         with urllib.request.urlopen(req, timeout=120) as resp:
             if xz_bin:
                 # Stream HTTP directly into `xz -dc -T0` to avoid storing 1-2.6 GiB on disk.
-                proc = subprocess.Popen(
+                with subprocess.Popen(
                     [xz_bin, "-dc", "-T0"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                )
-                assert proc.stdin is not None and proc.stdout is not None
+                ) as proc:
+                    assert proc.stdin is not None and proc.stdout is not None
 
-                import threading
+                    import threading
 
-                pump_err: list[BaseException] = []
+                    pump_err: list[BaseException] = []
 
-                def pump() -> None:
-                    try:
-                        while True:
-                            chunk = resp.read(1 << 20)
-                            if not chunk:
-                                break
-                            proc.stdin.write(chunk)
-                    except BaseException as exc:  # noqa: BLE001
-                        pump_err.append(exc)
-                    finally:
+                    def pump() -> None:
                         try:
-                            proc.stdin.close()
-                        except OSError:
-                            pass
+                            while True:
+                                chunk = resp.read(1 << 20)
+                                if not chunk:
+                                    break
+                                proc.stdin.write(chunk)
+                        except BaseException as exc:  # noqa: BLE001
+                            pump_err.append(exc)
+                        finally:
+                            try:
+                                proc.stdin.close()
+                            except OSError:
+                                pass
 
-                t = threading.Thread(target=pump, daemon=True)
-                t.start()
-                try:
-                    process_tar_fileobj(proc.stdout)
-                finally:
-                    proc.stdout.close()
-                    t.join()
-                    rc = proc.wait()
-                if pump_err:
-                    raise pump_err[0]
-                if rc != 0:
-                    raise RuntimeError(f"xz -dc failed while streaming {url} (rc={rc})")
+                    t = threading.Thread(target=pump, daemon=True)
+                    t.start()
+                    try:
+                        process_tar_fileobj(proc.stdout)
+                        # Drain trailing zero-block padding so xz finishes cleanly without SIGPIPE.
+                        while proc.stdout.read(1 << 20):
+                            pass
+                    except Exception:
+                        proc.kill()
+                        raise
+                    finally:
+                        proc.stdout.close()
+                        t.join()
+                        rc = proc.wait()
+                    if pump_err:
+                        raise pump_err[0]
+                    if rc != 0:
+                        raise RuntimeError(f"xz -dc failed while streaming {url} (rc={rc})")
             else:
                 with lzma.LZMAFile(resp, "rb") as dec:
                     process_tar_fileobj(dec)
@@ -330,8 +379,17 @@ def build_index(
     systems_map: dict[str, list[dict[str, Any]]],
     existing_index: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    target_base = f"https://github.com/{repo}/releases/download/{release_tag}"
     merged_systems: dict[str, dict[str, Any]] = {}
     if existing_index and isinstance(existing_index.get("systems"), dict):
+        old_repo = existing_index.get("repo")
+        old_tag = existing_index.get("release_tag")
+        old_base = existing_index.get("asset_base_url")
+        if (old_repo and old_repo != repo) or (old_tag and old_tag != release_tag) or (old_base and old_base != target_base):
+            raise ValueError(
+                f"Cannot --merge-index from {old_repo}@{old_tag} ({old_base}) into {repo}@{release_tag} ({target_base}); "
+                f"merged entries would point to assets missing from {release_tag}."
+            )
         for sys_name, sys_obj in existing_index["systems"].items():
             by_name = {f["name"]: f for f in sys_obj.get("files", [])}
             merged_systems[sys_name] = by_name
@@ -406,14 +464,24 @@ def publish_release(repo: str, release_tag: str, out_dir: Path, asset_paths: lis
             ],
             check=True,
         )
-    # Upload in batches to avoid command-line length limits.
-    all_files = [out_dir / "mist-v2.5-index.json", out_dir / "SHA256SUMS.txt"] + asset_paths
+    # Upload assets FIRST in batches, then SHA256SUMS.txt, then mist-v2.5-index.json LAST
+    # so the published index never points to assets that have not finished uploading.
     batch_size = 20
-    for i in range(0, len(all_files), batch_size):
-        batch = [str(p) for p in all_files[i : i + batch_size]]
-        print(f"[publish] uploading {len(batch)} assets ({i + 1}..{i + len(batch)} of {len(all_files)})...", file=sys.stderr, flush=True)
+    for i in range(0, len(asset_paths), batch_size):
+        batch = [str(p) for p in asset_paths[i : i + batch_size]]
+        print(
+            f"[publish] uploading {len(batch)} assets ({i + 1}..{i + len(batch)} of {len(asset_paths)})...",
+            file=sys.stderr,
+            flush=True,
+        )
         subprocess.run(
             [gh, "release", "upload", release_tag, "--repo", repo, "--clobber", *batch],
+            check=True,
+        )
+    for meta_file in (out_dir / "SHA256SUMS.txt", out_dir / "mist-v2.5-index.json"):
+        print(f"[publish] uploading {meta_file.name}...", file=sys.stderr, flush=True)
+        subprocess.run(
+            [gh, "release", "upload", release_tag, "--repo", repo, "--clobber", str(meta_file)],
             check=True,
         )
 
