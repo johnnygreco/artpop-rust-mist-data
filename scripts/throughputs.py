@@ -14,13 +14,13 @@ before redistribution, or distribute this downloader and build locally.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from pathlib import Path
 import tarfile
-import urllib.request
 import zipfile
+
+import reference_cache
 
 import numpy as np
 from astropy.constants import h
@@ -61,20 +61,7 @@ def _download(cache, url):
     name = url.rsplit("/", 1)[1]
     if url.startswith(RUBIN):
         name = "v1.9.2_" + name
-    path = cache / name
-    if path.exists():
-        data = path.read_bytes()
-    else:
-        with urllib.request.urlopen(url, timeout=90) as response:
-            data = response.read()
-    if hashlib.sha256(data).hexdigest() != SHA256[name]:
-        raise ValueError(f"Unexpected SHA-256 for {path} from {url}")
-    if not path.exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        partial = path.with_suffix(".part")
-        partial.write_bytes(data)
-        partial.replace(path)
-    return path
+    return reference_cache.download(cache / name, url, SHA256[name])
 
 
 def _record(instrument, band, wave_nm, throughput, area, **metadata):

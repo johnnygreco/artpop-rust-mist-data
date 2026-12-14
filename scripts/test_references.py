@@ -1,7 +1,9 @@
 """Numerical and release-format tests. No network needed."""
+import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 try:
@@ -20,6 +22,12 @@ class ReleaseTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_bad_roman_download_does_not_poison_cache(self):
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(b"bad archive")):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                roman.download(self.root, roman.ZIP)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_finite_centered_f64_le(self):
         kernel = np.arange(25, dtype=float).reshape(5, 5)

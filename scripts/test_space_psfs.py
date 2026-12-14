@@ -15,6 +15,7 @@ except ModuleNotFoundError as exc:
         raise
     raise unittest.SkipTest("Install scripts/requirements-references.txt for PSF tests") from exc
 
+import reference_cache
 import space_psfs as psfs
 
 
@@ -28,11 +29,11 @@ class SpacePSFs(unittest.TestCase):
         digest = hashlib.sha256(b"original").hexdigest()
         with patch("urllib.request.urlopen", return_value=io.BytesIO(b"error page")):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
-                psfs._download(self.path, "https://example.org/test", digest)
+                reference_cache.download(self.path, "https://example.org/test", digest)
         self.assertFalse(self.path.exists())
         self.path.write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
-            psfs._download(self.path, "https://example.org/test", digest)
+            reference_cache.download(self.path, "https://example.org/test", digest)
 
     def test_epsf_samples_integer_offsets_on_correct_plane(self):
         cube = np.zeros((9, 101, 101), dtype="f4")

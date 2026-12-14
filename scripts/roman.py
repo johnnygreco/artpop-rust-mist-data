@@ -2,9 +2,9 @@
 
 from pathlib import Path
 import math
-import hashlib
-import urllib.request
 import zipfile
+
+import reference_cache
 
 import numpy as np
 from astropy.io import fits
@@ -20,17 +20,9 @@ DETECTORS = ("SCA02", "SCA09", "SCA18")
 
 def download(cache, url):
     out = cache / url.rsplit("/", 1)[1]
-    if not out.exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        partial = out.with_suffix(".part")
-        with urllib.request.urlopen(url, timeout=90) as response:
-            partial.write_bytes(response.read())
-        partial.replace(out)
     pins = {line.split()[1]: line.split()[0]
             for line in Path(__file__).with_suffix(".sha256").read_text().splitlines()}
-    if hashlib.sha256(out.read_bytes()).hexdigest() != pins[out.name]:
-        raise ValueError(f"Unexpected SHA-256 for {out.name}")
-    return out
+    return reference_cache.download(out, url, pins[out.name])
 
 
 def psfs(cache: Path):

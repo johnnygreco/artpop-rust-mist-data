@@ -8,12 +8,11 @@ exposure-specific PSFs or absolute encircled-energy calibrations.
 """
 from __future__ import annotations
 
-import hashlib
 import math
-import tempfile
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+import reference_cache
 
 import numpy as np
 from astropy.io import fits
@@ -74,24 +73,6 @@ _NIRCAM_FILES = (
     ("F356W", "1025335747903", "b59220c47265a6310b01b9d0c16f7a64403ffa70472e1faa2ca98790cbdf631b"),
     ("F444W", "1025337471400", "3fc5d68ac70f93e4aec491cb16f7382978c1b1647a833427e2d4025ab29b9cf1"),
 )
-
-
-def _download(path: Path, url: str, digest: str) -> Path:
-    """Verify warm caches too. Never store an error page as a FITS file."""
-    cached = path.is_file()
-    if cached:
-        data = path.read_bytes()
-    else:
-        with urllib.request.urlopen(url, timeout=120) as response:
-            data = response.read()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError(f"SHA-256 mismatch for {path} from {url}")
-    if not cached:
-        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-            partial = Path(tmp) / path.name
-            partial.write_bytes(data)
-            partial.replace(path)
-    return path
 
 
 def _epsf(path: Path, camera: Camera) -> np.ndarray:
@@ -170,14 +151,13 @@ def references(cache: Path):
     Asymmetric wings can make the first moment differ from the source position.
     Only NIRCam supplies optical subpixels suitable for a new pixel integration.
     """
-    cache.mkdir(parents=True, exist_ok=True)
     for camera, band, digest in _HST_FILES:
         name = camera.filename.format(band)
         instrument = "acs" if camera == ACS else "wfc3"
         section = f"/hst/instrumentation/{instrument}/data-analysis/psf"
         page = "https://www.stsci.edu" + section
         url = f"{HST_FILES}{section}/_documents/{name}"
-        path = _download(cache / name, url, digest)
+        path = reference_cache.download(cache / name, url, digest)
         era = "post-SM4 " if camera == ACS else ""
         yield dict(
             instrument=camera.instrument, filter=band, detector=camera.detector,
@@ -195,5 +175,5 @@ def references(cache: Path):
     for band, file_id, digest in _NIRCAM_FILES:
         name = f"PSF_NIRCam_in_flight_opd_filter_{band}.fits"
         url = BOX + file_id
-        path = _download(cache / name, url, digest)
+        path = reference_cache.download(cache / name, url, digest)
         yield dict(source_url=url, source_path=path, **_nircam(path, band))
