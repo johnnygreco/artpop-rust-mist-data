@@ -79,3 +79,37 @@ Or run the **Sync MIST v2.5 Mirror** workflow manually from the GitHub Actions t
 ## License
 
 The packaging scripts and workflow in this repository are licensed under the [Apache License 2.0](LICENSE). MIST stellar evolution models and synthetic photometry are distributed by the [MIST project](https://mist.science/).
+
+## Telescope reference libraries
+
+Two independent GitHub Releases provide on-demand instrument data. Existing MIST releases and URLs are unchanged. See the [sources, credits, and limitations](REFERENCES.md) before using these data.
+
+| Index | Contents |
+| --- | --- |
+| [PSFs](https://github.com/johnnygreco/artpop-rust-mist-data/releases/download/psf-v1-r1/psf-index.json) | 47 reference kernels, including 24 Roman WFI models at three focal-plane positions, ten NIRCam models, two ACS/WFC and eleven WFC3 empirical samples |
+| [Filters](https://github.com/johnnygreco/artpop-rust-mist-data/releases/download/filters-v1-r1/filters-index.json) | 65 band and detector combinations with AB zero points, pivot wavelengths, effective collecting areas and provenance. The 11 Rubin and HSC records point directly to the observatories' tables. |
+
+Use an ArtPop build with telescope support. The Rust client embeds the indexes, so selecting a filter needs no network discovery. On first use it fetches the requested data into the configured data directory and verifies compressed and decoded SHA-256 digests. Ground seeing is analytic and requires no download.
+
+```bash
+artpop-rust telescope list --set instrument=Roman_WFI
+artpop-rust telescope fetch --set instrument=Roman_WFI --set 'filters=["F062","F106","F184"]' --set psfs=both
+artpop-rust --offline psf build --set kind=reference --set instrument=Roman_WFI --set filter=F106
+```
+
+The PSF index gives the original FITS file and normalized detector and optional optical planes. Zstandard-compressed `.f64` arrays contain little-endian IEEE 754 values in row-major order. Shapes use [height, width]. Scales are in arcsec per detector pixel. Divide by `oversample` for the optical grid. The Rust client can fit approximate extensions at the requested sampling, with no change to the archived kernels. The mirrored filter CSV columns are `wave` in micrometers and `trans` in square meters. An AB zero point gives the magnitude for one electron per second.
+
+### Rebuild and verify
+
+Use a clean Python 3.14 virtual environment. The optional real-data tests use the build cache. Downloads are pinned to upstream SHA-256 digests. Review upstream changes before changing those pins and release a new tag for each revised index.
+
+```bash
+python -m pip install -r scripts/requirements-references.txt
+python scripts/build_references.py --cache dist/cache --out dist
+ARTPOP_ROMAN_CACHE=dist/cache/roman ARTPOP_STSCI_CACHE=dist/cache/stsci ARTPOP_CURVES_CACHE=dist/cache/curves \
+  python -W error -m unittest discover -s scripts -p 'test_*.py' -v
+python scripts/publish_references.py dist/psf-v1-r1
+python scripts/publish_references.py dist/filters-v1-r1
+```
+
+For a new revision, pass `--library psf --psf-tag psf-v1-r2` or `--library filters --filters-tag filters-v1-r2` to the builder. To publish, add `--publish --target "$(git rev-parse HEAD)"` to the verifier after pushing the packaging commit. This creates a draft, uploads and checks its assets, then publishes it without changing which release is marked latest. Copy the resulting indexes into ArtPop's `data/` directory in a matching client update.
